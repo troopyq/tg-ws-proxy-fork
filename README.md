@@ -48,6 +48,12 @@ Telegram Desktop → SOCKS5 (127.0.0.1:1080) → TG WS Proxy → WSS (kws*.web.t
 pip install -r requirements.txt
 ```
 
+## Установка из исходников (на Android)
+
+```bash
+pip install -r requirements-android.txt
+```
+
 ### Windows (Tray-приложение)
 
 ```bash

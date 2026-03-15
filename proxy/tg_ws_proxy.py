@@ -11,7 +11,8 @@ import struct
 import sys
 import time
 from typing import Dict, List, Optional, Set, Tuple
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from Crypto.Cipher import AES
 
 
 DEFAULT_PORT = 1080
@@ -69,6 +70,17 @@ _IP_TO_DC: Dict[str, Tuple[int, bool]] = {
 }
 
 _dc_opt: Dict[int, Optional[str]] = {}
+
+
+def _make_aes_ctr_cipher(key: bytes, iv: bytes) -> AES:
+    """
+    Create an AES-CTR cipher equivalent to the previous cryptography-based one.
+
+    Both encryption and decryption in CTR mode are the same operation, so
+    we use .encrypt() for both directions.
+    """
+    initial_value = int.from_bytes(iv, 'big')
+    return AES.new(key, AES.MODE_CTR, nonce=b'', initial_value=initial_value)
 
 # DCs where WS is known to fail (302 redirect)
 # Raw TCP fallback will be used instead
@@ -367,9 +379,8 @@ def _dc_from_init(data: bytes) -> Tuple[Optional[int], bool]:
     try:
         key = bytes(data[8:40])
         iv = bytes(data[40:56])
-        cipher = Cipher(algorithms.AES(key), modes.CTR(iv))
-        encryptor = cipher.encryptor()
-        keystream = encryptor.update(b'\x00' * 64) + encryptor.finalize()
+        cipher = _make_aes_ctr_cipher(key, iv)
+        keystream = cipher.encrypt(b'\x00' * 64)
         plain = bytes(a ^ b for a, b in zip(data[56:64], keystream[56:64]))
         proto = struct.unpack('<I', plain[0:4])[0]
         dc_raw = struct.unpack('<h', plain[4:6])[0]
@@ -398,9 +409,8 @@ def _patch_init_dc(data: bytes, dc: int) -> bytes:
     try:
         key_raw = bytes(data[8:40])
         iv = bytes(data[40:56])
-        cipher = Cipher(algorithms.AES(key_raw), modes.CTR(iv))
-        enc = cipher.encryptor()
-        ks = enc.update(b'\x00' * 64) + enc.finalize()
+        cipher = _make_aes_ctr_cipher(key_raw, iv)
+        ks = cipher.encrypt(b'\x00' * 64)
         patched = bytearray(data[:64])
         patched[60] = ks[60] ^ new_dc[0]
         patched[61] = ks[61] ^ new_dc[1]
@@ -426,13 +436,13 @@ class _MsgSplitter:
     def __init__(self, init_data: bytes):
         key_raw = bytes(init_data[8:40])
         iv = bytes(init_data[40:56])
-        cipher = Cipher(algorithms.AES(key_raw), modes.CTR(iv))
-        self._dec = cipher.encryptor()
-        self._dec.update(b'\x00' * 64)  # skip init packet
+        self._cipher = _make_aes_ctr_cipher(key_raw, iv)
+        # skip init packet
+        self._cipher.encrypt(b'\x00' * 64)
 
     def split(self, chunk: bytes) -> List[bytes]:
         """Decrypt to find message boundaries, return split ciphertext."""
-        plain = self._dec.update(chunk)
+        plain = self._cipher.encrypt(chunk)
         boundaries = []
         pos = 0
         while pos < len(plain):
