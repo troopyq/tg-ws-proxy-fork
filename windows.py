@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import os
+import platform
 import psutil
+import subprocess
 import sys
 import threading
 import time
@@ -12,7 +13,6 @@ import webbrowser
 import pystray
 import pyperclip
 import asyncio as _asyncio
-import customtkinter as ctk
 from pathlib import Path
 from typing import Dict, Optional
 from PIL import Image, ImageDraw, ImageFont
@@ -21,7 +21,18 @@ import proxy.tg_ws_proxy as tg_ws_proxy
 
 
 APP_NAME = "TgWsProxy"
-APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+
+_SYSTEM = platform.system()
+IS_WINDOWS = _SYSTEM == "Windows"
+IS_MACOS = _SYSTEM == "Darwin"
+
+if IS_WINDOWS:
+    APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+elif IS_MACOS:
+    APP_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
+else:
+    APP_DIR = Path.home() / f".{APP_NAME.lower()}"
+
 CONFIG_FILE = APP_DIR / "config.json"
 LOG_FILE = APP_DIR / "proxy.log"
 FIRST_RUN_MARKER = APP_DIR / ".first_run_done"
@@ -45,6 +56,14 @@ _lock_file_path: Optional[Path] = None
 
 log = logging.getLogger("tg-ws-tray")
 
+try:
+    if not IS_MACOS:
+        import customtkinter as ctk
+    else:
+        ctk = None
+except Exception:
+    ctk = None
+
 
 def _same_process(lock_meta: dict, proc: psutil.Process) -> bool:
     try:
@@ -56,9 +75,11 @@ def _same_process(lock_meta: dict, proc: psutil.Process) -> bool:
         return False
 
     frozen = bool(getattr(sys, "frozen", False))
-    if frozen:
+    if frozen and IS_WINDOWS:
         return os.path.basename(sys.executable) == proc.name()
 
+    # For non-frozen builds or non-Windows platforms we don't try to be smart:
+    # allow multiple instances and clean up stale locks only.
     return False
 
 
@@ -188,12 +209,19 @@ def _make_icon_image(size: int = 64):
 
 
 def _load_icon():
-    icon_path = Path(__file__).parent / "icon.ico"
-    if icon_path.exists() and Image:
-        try:
-            return Image.open(str(icon_path))
-        except Exception:
-            pass
+    icon_candidates = []
+    if IS_WINDOWS:
+        icon_candidates.append(Path(__file__).parent / "icon.ico")
+    # On macOS / Linux prefer PNG if present, but ICO will also work
+    icon_candidates.append(Path(__file__).parent / "icon.png")
+    icon_candidates.append(Path(__file__).parent / "icon.ico")
+
+    for icon_path in icon_candidates:
+        if icon_path.exists() and Image:
+            try:
+                return Image.open(str(icon_path))
+            except Exception:
+                continue
     return _make_icon_image()
 
 
@@ -263,33 +291,91 @@ def restart_proxy():
     start_proxy()
 
 
+def _escape_applescript_string(s: str) -> str:
+    # AppleScript string literal uses double quotes; escape them and normalize newlines.
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _show_error(text: str, title: str = "TG WS Proxy — Ошибка"):
-    ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    if IS_WINDOWS:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+        return
+
+    if IS_MACOS:
+        try:
+            t = _escape_applescript_string(text)
+            ttl = _escape_applescript_string(title)
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'display dialog "{t}" with title "{ttl}" buttons {{"OK"}} default button "OK" with icon stop',
+                ],
+                check=False,
+            )
+        except Exception:
+            log.error("Error dialog (%s): %s", title, text)
+        return
+
+    # Other platforms: fallback to logging only (avoid hard Tk dependency)
+    log.error("Error dialog (%s): %s", title, text)
 
 
 def _show_info(text: str, title: str = "TG WS Proxy"):
-    ctypes.windll.user32.MessageBoxW(0, text, title, 0x40)
+    if IS_WINDOWS:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x40)
+        return
+
+    if IS_MACOS:
+        try:
+            t = _escape_applescript_string(text)
+            ttl = _escape_applescript_string(title)
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'display dialog "{t}" with title "{ttl}" buttons {{"OK"}} default button "OK"',
+                ],
+                check=False,
+            )
+        except Exception:
+            log.info("Info dialog (%s): %s", title, text)
+        return
+
+    # Other platforms: fallback to logging only (avoid hard Tk dependency)
+    log.info("Info dialog (%s): %s", title, text)
 
 
 def _on_open_in_telegram(icon=None, item=None):
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    url = f"tg://socks?server=127.0.0.1&port={port}"
-    log.info("Opening %s", url)
     try:
-        result = webbrowser.open(url)
-        if not result:
-            raise RuntimeError("webbrowser.open returned False")
-    except Exception:
-        log.info("Browser open failed, copying to clipboard")
+        port = _config.get("port", DEFAULT_CONFIG["port"])
+        url = f"tg://socks?server=127.0.0.1&port={port}"
+        log.info("Opening %s", url)
         try:
-            pyperclip.copy(url)
-            _show_info(
-                f"Не удалось открыть Telegram автоматически.\n\n"
-                f"Ссылка скопирована в буфер обмена, отправьте её в телеграмм и нажмите по ней ЛКМ:\n{url}",
-                "TG WS Proxy")
-        except Exception as exc:
-            log.error("Clipboard copy failed: %s", exc)
-            _show_error(f"Не удалось скопировать ссылку:\n{exc}")
+            result = webbrowser.open(url)
+            if not result:
+                raise RuntimeError("webbrowser.open returned False")
+        except Exception:
+            log.info("Browser open failed, copying to clipboard")
+            try:
+                pyperclip.copy(url)
+                _show_info(
+                    "Не удалось открыть Telegram автоматически.\n\n"
+                    "Ссылка скопирована в буфер обмена. "
+                    "Отправьте её себе в Telegram (например, сохранённые сообщения) "
+                    "и нажмите по ней ЛКМ, чтобы применить настройки прокси.",
+                    "TG WS Proxy",
+                )
+            except Exception as exc:
+                log.error("Clipboard copy failed: %s", exc)
+                _show_error(f"Не удалось скопировать ссылку:\n{exc}")
+    except Exception as exc:
+        log.error("Unexpected error in _on_open_in_telegram: %s", exc)
+        _show_error(f"Не удалось открыть Telegram или подготовить ссылку:\n{exc}")
 
 
 def _on_restart(icon=None, item=None):
@@ -297,7 +383,32 @@ def _on_restart(icon=None, item=None):
 
 
 def _on_edit_config(icon=None, item=None):
-    threading.Thread(target=_edit_config_dialog, daemon=True).start()
+    if IS_MACOS:
+        threading.Thread(target=_edit_config_macos, daemon=True).start()
+    else:
+        threading.Thread(target=_edit_config_dialog, daemon=True).start()
+
+
+def _edit_config_macos():
+    """
+    macOS: avoid Tk/customtkinter to prevent crashes in some bundled runtimes.
+    Provide full functionality via editable config.json + restart.
+    """
+    _ensure_dirs()
+    save_config(_config)
+    try:
+        subprocess.Popen(["open", "-t", str(CONFIG_FILE)])
+    except Exception as exc:
+        log.error("Failed to open config file: %s", exc)
+        _show_error(f"Не удалось открыть файл настроек:\n{exc}")
+        return
+
+    _show_info(
+        "Настройки открыты в текстовом редакторе.\n\n"
+        "После изменения сохраните файл и выберите «Перезапустить прокси» в меню.\n\n"
+        f"Файл: {CONFIG_FILE}",
+        "TG WS Proxy — Настройки",
+    )
 
 
 def _edit_config_dialog():
@@ -450,7 +561,20 @@ def _edit_config_dialog():
 def _on_open_logs(icon=None, item=None):
     log.info("Opening log file: %s", LOG_FILE)
     if LOG_FILE.exists():
-        os.startfile(str(LOG_FILE))
+        if IS_WINDOWS:
+            os.startfile(str(LOG_FILE))
+        elif IS_MACOS:
+            try:
+                subprocess.Popen(["open", str(LOG_FILE)])
+            except Exception as exc:
+                log.error("Failed to open log file: %s", exc)
+                _show_error(f"Не удалось открыть файл логов:\n{exc}")
+        else:
+            try:
+                subprocess.Popen(["xdg-open", str(LOG_FILE)])
+            except Exception as exc:
+                log.error("Failed to open log file: %s", exc)
+                _show_error(f"Не удалось открыть файл логов:\n{exc}")
     else:
         _show_info("Файл логов ещё не создан.", "TG WS Proxy")
 
@@ -472,6 +596,101 @@ def _on_exit(icon=None, item=None):
         icon.stop()
 
 
+#
+# macOS автозапуск через LaunchAgents (опционально)
+#
+
+LAUNCH_AGENT_ID = "com.tgwsproxy.app"
+
+
+def _launch_agent_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_ID}.plist"
+
+
+def _is_autostart_enabled_macos() -> bool:
+    if not IS_MACOS:
+        return False
+    return _launch_agent_plist_path().exists()
+
+
+def _enable_autostart_macos():
+    if not IS_MACOS:
+        return
+
+    plist_path = _launch_agent_plist_path()
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Для обычного python-скрипта и для собранного .app используем разные ProgramArguments
+    if getattr(sys, "frozen", False):
+        # Запущены из PyInstaller .app/.exe — используем сам бинарник
+        exec_path = Path(sys.executable).resolve()
+        program_args = f"""
+    <array>
+        <string>{exec_path}</string>
+    </array>"""
+        working_dir = exec_path.parent
+    else:
+        script_path = Path(__file__).resolve()
+        program_args = f"""
+    <array>
+        <string>/usr/bin/env</string>
+        <string>python3</string>
+        <string>{script_path}</string>
+    </array>"""
+        working_dir = script_path.parent
+
+    plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_ID}</string>
+    <key>ProgramArguments</key>
+{program_args}
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>WorkingDirectory</key>
+    <string>{working_dir}</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/tgwsproxy.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/tgwsproxy.err.log</string>
+</dict>
+</plist>
+"""
+    try:
+        plist_path.write_text(plist_content, encoding="utf-8")
+        # Не запускаем вторую копию сразу; автозапуск сработает при следующем входе в систему.
+        log.info("Enabled macOS autostart via %s", plist_path)
+        _show_info("Автозапуск включён.\nПриложение будет запускаться при входе в систему "
+                   "после следующего входа в аккаунт.",
+                   "TG WS Proxy")
+    except Exception as exc:
+        log.error("Failed to enable macOS autostart: %s", exc)
+        _show_error(f"Не удалось включить автозапуск:\n{exc}")
+
+
+def _disable_autostart_macos():
+    if not IS_MACOS:
+        return
+
+    plist_path = _launch_agent_plist_path()
+    try:
+        if plist_path.exists():
+            # Пытаемся выгрузить, затем удаляем файл.
+            subprocess.run(["launchctl", "unload", str(plist_path)],
+                           check=False)
+            plist_path.unlink(missing_ok=True)
+        log.info("Disabled macOS autostart")
+        _show_info("Автозапуск выключен.\nПриложение больше не будет запускаться при входе.",
+                   "TG WS Proxy")
+    except Exception as exc:
+        log.error("Failed to disable macOS autostart: %s", exc)
+        _show_error(f"Не удалось выключить автозапуск:\n{exc}")
+
+
 
 def _show_first_run():
     _ensure_dirs()
@@ -481,6 +700,18 @@ def _show_first_run():
     host = _config.get("host", DEFAULT_CONFIG["host"])
     port = _config.get("port", DEFAULT_CONFIG["port"])
     tg_url = f"tg://socks?server={host}&port={port}"
+
+    if IS_MACOS:
+        FIRST_RUN_MARKER.touch()
+        _show_info(
+            "Прокси запущен и работает в меню-баре.\n\n"
+            "Подключение Telegram Desktop:\n"
+            f"  SOCKS5 → {host}:{port} (без логина/пароля)\n\n"
+            "Автоматически можно через пункт меню «Открыть в Telegram».\n\n"
+            f"Ссылка:\n{tg_url}",
+            "TG WS Proxy",
+        )
+        return
 
     if ctk is None:
         FIRST_RUN_MARKER.touch()
@@ -623,7 +854,7 @@ def _build_menu():
         return None
     host = _config.get("host", DEFAULT_CONFIG["host"])
     port = _config.get("port", DEFAULT_CONFIG["port"])
-    return pystray.Menu(
+    items = [
         pystray.MenuItem(
             f"Открыть в Telegram ({host}:{port})",
             _on_open_in_telegram,
@@ -632,9 +863,37 @@ def _build_menu():
         pystray.MenuItem("Перезапустить прокси", _on_restart),
         pystray.MenuItem("Настройки...", _on_edit_config),
         pystray.MenuItem("Открыть логи", _on_open_logs),
+    ]
+
+    # macOS: optional autostart in background via LaunchAgents
+    if IS_MACOS:
+        def _toggle_autostart(icon=None, item=None):
+            def _worker():
+                if _is_autostart_enabled_macos():
+                    _disable_autostart_macos()
+                else:
+                    _enable_autostart_macos()
+
+                # Обновляем текст пункта меню после изменения состояния
+                try:
+                    if _tray_icon is not None:
+                        _tray_icon.menu = _build_menu()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        label = ("Выключить автозапуск при входе"
+                 if _is_autostart_enabled_macos()
+                 else "Включить автозапуск при входе")
+        items.append(pystray.MenuItem(label, _toggle_autostart))
+
+    items.extend([
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Выход", _on_exit),
-    )
+    ])
+
+    return pystray.Menu(*items)
 
 
 def run_tray():

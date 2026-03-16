@@ -40,6 +40,38 @@ jobs:
           path: |
             dist/TgWsProxy.exe
 
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install pyinstaller
+        run: pip install pyinstaller
+
+      - name: Build macOS app with PyInstaller
+        run: pyinstaller packaging/macos.spec --noconfirm
+
+      - name: Archive .app bundle
+        run: |
+          cd dist
+          zip -r TgWsProxy-macos.zip "TgWsProxy.app"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TgWsProxy-macos
+          path: dist/TgWsProxy-macos.zip
+
   build-win7:
     runs-on: windows-latest
     steps:
@@ -71,7 +103,7 @@ jobs:
           path: dist/TgWsProxy-win7.exe
 
   release:
-    needs: [build, build-win7]
+    needs: [build, build-win7, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download main build
@@ -86,6 +118,12 @@ jobs:
           name: TgWsProxy-win7
           path: dist
 
+      - name: Download macOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: TgWsProxy-macos
+          path: dist
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -96,6 +134,7 @@ jobs:
           files: |
             dist/TgWsProxy.exe
             dist/TgWsProxy-win7.exe
+            dist/TgWsProxy-macos.zip
           draft: false
           prerelease: false
         env:
